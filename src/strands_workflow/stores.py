@@ -130,8 +130,11 @@ class SQLStore:
                     WHERE r.version = ? AND r.workflow IN ({marks}) AND (
                         r.status = 'pending'
                         OR (r.status = 'running' AND r.lease_until < {self.NOW})
-                        OR (r.status = 'waiting' AND (r.deadline <= {self.NOW} OR r.wake_at <= {self.NOW} OR EXISTS (
-                            SELECT 1 FROM workflow_signals s WHERE s.run_id = r.id AND s.name = r.waiting_for)))
+                        OR (r.status = 'waiting' AND (r.deadline <= {self.NOW} OR r.wake_at <= {self.NOW} OR (EXISTS (
+                            SELECT 1 FROM workflow_signals s WHERE s.run_id = r.id AND s.name = r.waiting_for)
+                            -- with several approvals open, wake only once every one of them is answered
+                            AND NOT EXISTS (SELECT 1 FROM workflow_interrupts i WHERE i.run_id = r.id AND NOT EXISTS (
+                                SELECT 1 FROM workflow_signals s WHERE s.run_id = i.run_id AND s.name = i.id)))))
                     )
                     ORDER BY r.created_at LIMIT 1 {self.SKIP}
                 )

@@ -517,6 +517,18 @@ def t_tool_approvals(r):
     once("ops:model1", "ops:model2", "ops:model3", "tool:fast", "deploy:a", "deploy:b"); assert "deploy:c" not in effects()
 
 
+def t_waits_for_every_approval(r):
+    """Answering one of two open approvals must not wake the run, or the other one drops out of approvals()."""
+    call("start", "gated", r); drain()
+    p = pending(r); woke_on = call("status", r)["waiting_for"]
+    first = next(i for i in p.values() if i["id"] == woke_on); other = next(i for i in p.values() if i is not first)
+    assert call("approve", r, first["id"])
+    assert call("run_next") is None, "woke with an approval still open"
+    assert [i["id"] for i in call("approvals", r)] == [other["id"]]
+    assert call("approve", r, other["id"]); drain()
+    assert list(pending(r)) == ["{'env': 'c'}"]; once("ops:model1", "ops:model2", "deploy:a", "deploy:b")
+
+
 def t_approval_survives_crash(r):
     call("start", "single", r); drain()
     assert call("approve", r, list(pending(r).values())[0]["id"])
