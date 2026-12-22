@@ -1,0 +1,100 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "strands-workflow"
+dynamic = ["version"]
+description = "Durable runs for Strands agents: survive crashes, wait for approvals, resume"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "Varun DeviReddy", email = "varun.d.reddy@gmail.com"}
+]
+keywords = ["strands", "agents", "ai", "durable", "workflow", "human-in-the-loop", "plugin"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+dependencies = [
+    "strands-agents>=1.70,<2",
+]
+
+[project.urls]
+Homepage = "https://github.com/varun7447/strands-workflow"
+Documentation = "https://github.com/varun7447/strands-workflow#readme"
+Repository = "https://github.com/varun7447/strands-workflow"
+Issues = "https://github.com/varun7447/strands-workflow/issues"
+
+[project.scripts]
+strands-workflow = "strands_workflow.cli:main"
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2", "psycopg_pool>=3.2"]
+harness = ["strands-harness>=0.8"]
+dev = [
+    "pytest>=8.0.0,<9.0.0",
+    "pytest-asyncio>=0.25.0,<1.0.0",
+    "ruff>=0.11.0,<1.0.0",
+    "mypy>=1.15.0,<2.0.0",
+    "hatch",
+]
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/strands_workflow"]
+
+[tool.hatch.envs.default]
+features = ["postgres", "harness"]
+dependencies = [
+    "pytest>=8.0.0,<9.0.0",
+    "pytest-asyncio>=0.25.0,<1.0.0",
+    "ruff>=0.11.0,<1.0.0",
+    "mypy>=1.15.0,<2.0.0",
+]
+
+[tool.hatch.envs.default.scripts]
+test = "pytest {args}"
+lint = "ruff check src tests examples"
+format = "ruff format src tests examples"
+typecheck = "mypy src"
+prepare = ["format", "lint", "typecheck", "test"]
+
+[tool.ruff]
+line-length = 120
+include = ["src/**/*.py", "tests/**/*.py", "examples/**/*.py"]
+
+[tool.ruff.format]
+# Kept exactly as it is in the original project, so its history stays readable. Lint rules for its style are off below.
+exclude = ["tests/test_workflow.py"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_workflow.py" = ["E501", "E702", "E731", "F841"]
+
+[tool.ruff.lint]
+select = [
+    "E",  # pycodestyle
+    "F",  # pyflakes
+    "I",  # isort
+    "B",  # flake8-bugbear
+]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
