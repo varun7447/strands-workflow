@@ -94,7 +94,7 @@ Set the database with the variable rather than `--db`, so the password stays out
 answer = await run.wait_for("approve", timeout=7 * 24 * 3600, default="reject")
 ```
 
-The run parks, and the clock keeps running through restarts. With no signal in time, the answer is `default`, and a later signal can't change it. Give the run a longer `timeout` than the wait: `rt.start(..., timeout=8 * 24 * 3600)`.
+The run parks, and the clock keeps running through restarts. It is the database's clock, so workers whose clocks disagree still agree on the deadline. With no signal in time, the answer is `default`, and a later signal can't change it. Signals are kept by name, so one sent before the run reaches `wait_for` is used when it gets there.
 
 ## Approve a tool call
 
@@ -116,7 +116,7 @@ for item in await rt.approvals():               # run_id, id, agent, tool, input
 - If several calls wait at once, the run continues when all of them are answered.
 - Strands' own interrupts (`tool_context.interrupt(...)` and hooks) also work. They appear in `rt.approvals()` with `kind: "input"`; answer with `rt.respond(run_id, id, value)`. A tool that interrupts starts again from its first line, so interrupt before any side effect.
 - `by` is recorded, not verified. Check who may approve in your own app.
-- Waiting counts toward the run's `timeout`, which is one hour unless you pass `rt.start(..., timeout=seconds)`.
+- The run's `timeout` counts only time spent working, not time parked. It is one hour unless you pass `rt.start(..., timeout=seconds)`.
 
 ## Use a Graph
 
@@ -152,13 +152,14 @@ Same options as `create_harness()`. Sub-agents save their own steps and inherit 
 | `sqlite:///runs.db` | One machine, any number of processes. Local disk only, not a network share. |
 | `postgresql://user:password@host/db` | Any number of machines. |
 
-Tables are created on first use. Switching the URL does not move existing runs. For another database, implement `RunStore`.
+Tables are created on first use and upgraded in place when a newer strands-workflow opens them. An older strands-workflow refuses a database that a newer one has upgraded. Switching the URL does not move existing runs. For another database, implement `RunStore`.
 
 ## Rules for workflow code
 
 - The workflow function runs again from the top after a crash. Put anything with a side effect, and anything that changes between runs (time, random values, API reads), inside an agent tool or `run.step(name, fn)`.
 - Build agents and graphs inside the workflow function, without a session manager.
 - Keep step and agent names unique within a run and stable across restarts.
+- Catching the park doesn't stop it. If code around `wait_for` or `run.invoke` catches the exception (`except Exception:`), the run still parks, and any later step waits until the answer arrives.
 - Change `version` when you change a workflow's steps. Keep old workers up until their runs finish.
 
 ## Security
@@ -172,7 +173,7 @@ To report a security problem, use [private vulnerability reporting](https://gith
 
 ## Not supported yet
 
-Live token streaming, Swarm, graph nodes that are not an Agent or Graph, binary content (images, documents), removal of old runs, schema migrations. The table layout may change before 1.0.
+Live token streaming, Swarm, graph nodes that are not an Agent or Graph, binary content (images, documents), removal of old runs.
 
 ## Development
 

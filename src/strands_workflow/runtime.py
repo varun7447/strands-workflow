@@ -86,6 +86,7 @@ class Run:
         self._interrupts: dict[str, dict] = {}  # Strands interrupt id -> what we show the approver
         self._seen: dict[str, int] = {}
         self._approvals: dict[str, dict] = {}  # by interrupt name, which survives the trip up from a sub-agent
+        self._parked: Suspended | None = None
 
     async def step(self, name: str, fn: Callable[[], Awaitable[Any]]) -> Any:
         """Return the saved result, or run fn once and save it. Results must be JSON-serializable."""
@@ -106,6 +107,7 @@ class Run:
         return result
 
     async def load(self, name: str) -> tuple[bool, Any]:
+        self._still_parked()
         try:
             return await self._store.load_step(self.id, name)
         except Exception:
@@ -116,7 +118,8 @@ class Run:
         """Park the run until signal(run_id, name, value). No worker is held while waiting.
 
         After timeout seconds without a signal, returns default. The clock keeps running through restarts,
-        and the outcome is saved, so a late signal can't change it. The run's own timeout still applies.
+        and the outcome is saved, so a late signal can't change it. The clock is the database's, so workers with
+        different clocks agree. Time parked here does not count toward the run's own timeout.
         """
         key, wake_at = f"wait:{name}", None
         found, saved = await self.load(key)
@@ -126,13 +129,13 @@ class Run:
         if not found and timeout is not None:
 
             async def until():
-                return time.time() + timeout
+                return await self._now() + timeout
 
             wake_at = await self.step(f"{key}:until", until)
-            if time.time() >= wake_at:
+            if await self._now() >= wake_at:
                 found, value = True, default
         if not found:
-            raise Suspended(name, wake_at=wake_at)
+            raise self._park(Suspended(name, wake_at=wake_at))
 
         async def outcome():
             return {"value": value}
@@ -169,6 +172,7 @@ class Run:
 
     async def invoke(self, target: Agent | Graph, prompt: Any, **kwargs: Any) -> Any:
         """Run an agent or a Graph. If it asks for approval or input, park the run until that arrives."""
+        self._still_parked()
         self._attach(target)
         result = await target.invoke_async(prompt, **kwargs)
         while self._is_interrupted(result):
@@ -181,7 +185,7 @@ class Run:
                 else:
                     missing.append(item)
             if missing:
-                raise Suspended(missing[0]["id"], missing)
+                raise self._park(Suspended(missing[0]["id"], missing))
             result = await target.invoke_async(responses, **kwargs)  # type: ignore[arg-type]
         if getattr(result, "status", None) == Status.FAILED:
             nodes = sorted(n.node_id for n in target.state.failed_nodes)  # type: ignore[union-attr]
@@ -215,6 +219,21 @@ class Run:
             if not path:
                 raise ValueError("Create the agent with plugins=[run.durable('some-name')]")
             self.durable(path).init_agent(target)
+
+    def _park(self, suspended: Suspended) -> Suspended:
+        self._parked = suspended
+        return suspended
+
+    def _still_parked(self) -> None:
+        """Once the run has parked, it may not do more work, even if workflow code caught the park."""
+        if self._parked is not None:
+            logger.warning("run_id=<%s> | workflow code caught the park, parking anyway", self.id)
+            raise self._parked
+
+    async def _now(self) -> float:
+        """The database clock when the store has one, so a worker's own clock can't move a deadline."""
+        now = getattr(self._store, "now", None)
+        return await now() if now else time.time()
 
     def _abandon(self) -> NoReturn:
         """Stop here. The lease runs out and a worker resumes from the last saved step."""
@@ -445,7 +464,10 @@ class WorkflowRuntime:
         return fn
 
     async def start(self, workflow, run_id: str, input: Any = None, *, timeout: float = 3600) -> bool:
-        """Queue a run. Returns False if run_id already exists, so duplicate triggers are harmless."""
+        """Queue a run. Returns False if run_id already exists, so duplicate triggers are harmless.
+
+        timeout: seconds the run may spend working. Time parked in wait_for or for an approval does not count.
+        """
         name = workflow if isinstance(workflow, str) else workflow.__name__
         if name not in self.workflows:
             raise ValueError(f"unknown workflow {name!r}")
@@ -519,6 +541,16 @@ class WorkflowRuntime:
 
         await asyncio.gather(*(loop() for _ in range(concurrency)))
 
+    @staticmethod
+    def _waiting(suspended: Suspended) -> dict[str, Any]:
+        items = json.loads(json.dumps(suspended.interrupts, default=str))
+        return {
+            "status": "waiting",
+            "waiting_for": suspended.waiting_for,
+            "interrupts": items,
+            "wake_at": suspended.wake_at,
+        }
+
     async def _execute(self, record: dict, owner: str, claimed_at: float) -> None:
         run = Run(self.store, record, owner, self.lease, claimed_at)
         beat = asyncio.create_task(run._heartbeat())
@@ -530,18 +562,24 @@ class WorkflowRuntime:
                 try:
                     async with asyncio.timeout(record["seconds_left"]) as limit:
                         result = await self.workflows[record["workflow"]](run, record["input"])
+                        run._still_parked()
                     json.dumps(result)  # an unsaveable result fails the run here instead of looping
                     end = {"status": "completed", "result": result}
                 except Suspended as e:
-                    items = json.loads(json.dumps(e.interrupts, default=str))
-                    end = {"status": "waiting", "waiting_for": e.waiting_for, "interrupts": items, "wake_at": e.wake_at}
+                    end = self._waiting(e)
                 except asyncio.CancelledError:
                     if run._fatal is None:
                         raise
                     asyncio.current_task().uncancel()  # type: ignore[union-attr]
                     end = {"status": "failed", "error": repr(run._fatal)}
                 except Exception as e:
-                    end = {"status": "timed_out"} if limit.expired() else {"status": "failed", "error": repr(e)}
+                    if run._parked is not None:
+                        logger.warning("run_id=<%s> | workflow code turned the park into %r, parking anyway", run.id, e)
+                        end = self._waiting(run._parked)
+                    elif limit.expired():
+                        end = {"status": "timed_out"}
+                    else:
+                        end = {"status": "failed", "error": repr(e)}
             # If the lease was lost this changes nothing. If cancelled, the lease expires and a worker resumes it.
             await self.store.finish_run(run.id, owner, **end)
         finally:

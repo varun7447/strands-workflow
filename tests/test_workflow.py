@@ -321,6 +321,15 @@ async def limited(run, task):
     return [first, await run.wait_for("b")]
 
 
+async def swallowed(run, task):
+    try:
+        answer = await run.wait_for("ok")
+    except Exception:
+        answer = "fallback"
+    await run.step("after", lambda: effect("after"))
+    return answer
+
+
 async def sleepy(run, task):
     await asyncio.sleep(30)
 
@@ -343,7 +352,7 @@ async def unsaveable(run, task):
 
 def runtime():
     rt = WorkflowRuntime(ENV["T_URL"], version=ENV["T_VERSION"], lease=LEASE, max_crashes=2)
-    for fn in (pipeline, approval, limited, sleepy, flaky, poison, unsaveable, gated, single, asking, hooked,
+    for fn in (pipeline, approval, limited, swallowed, sleepy, flaky, poison, unsaveable, gated, single, asking, hooked,
                graph_crash, graph_gate, graph_loop, graph_fail, replayed, misuse,
                as_tool, harness_sub, background, image):
         rt.workflow(fn)
@@ -470,9 +479,27 @@ def t_wait_with_a_limit(r):
 
 def t_deadlines(r):
     call("start", "sleepy", r, timeout=2); call("start", "approval", r + "-w", timeout=2)
-    drain(); drain()
+    drain(); time.sleep(2.5); drain()
     assert call("status", r)["status"] == "timed_out"
-    assert call("status", r + "-w")["status"] == "timed_out"  # never approved
+    assert call("status", r + "-w")["status"] == "waiting"  # time parked does not count toward the limit
+    call("signal", r + "-w", "approve", True); drain()
+    assert call("status", r + "-w")["status"] == "completed"
+
+
+def t_caught_park_still_parks(r):
+    call("start", "swallowed", r); drain()
+    assert call("status", r)["status"] == "waiting" and "after" not in effects()
+    call("signal", r, "ok", "yes"); drain()
+    s = call("status", r); assert s["status"] == "completed" and s["result"] == "yes", s; once("after")
+
+
+def t_wait_uses_database_clock(r):
+    call("start", "limited", r); drain(SKEW="120")  # a worker clock ahead must not stretch the 2-second wait
+    time.sleep(2.5); drain()
+    assert effects().count("first:reject") == 1, effects()
+    call("start", "limited", r + "-b"); drain(); time.sleep(2.5)
+    drain(SKEW="-120")  # nor may one behind make the run spin
+    assert effects().count("first:reject") == 2, effects()
 
 
 def t_retry_keeps_saved_steps(r):
@@ -690,6 +717,8 @@ async def drain_all():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--worker"]:
+        if ENV.get("SKEW"):  # this worker's own clock is wrong by SKEW seconds
+            real_time = time.time; time.time = lambda: real_time() + float(ENV["SKEW"])
         asyncio.run(drain_all())
         sys.exit()
     tmp = tempfile.mkdtemp()

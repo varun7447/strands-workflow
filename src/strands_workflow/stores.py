@@ -43,8 +43,15 @@ CREATE TABLE IF NOT EXISTS workflow_interrupts (
     id TEXT NOT NULL,
     detail TEXT NOT NULL,
     PRIMARY KEY (run_id, id)
-)
+);
+CREATE TABLE IF NOT EXISTS workflow_schema (version INTEGER NOT NULL)
 """
+
+# Applied in order, once each, inside the same locked transaction as SCHEMA. Never edit or reorder an entry.
+MIGRATIONS = [
+    "ALTER TABLE workflow_runs ADD COLUMN parked_at DOUBLE PRECISION",
+    "UPDATE workflow_runs SET parked_at = {now} WHERE status = 'waiting'",
+]
 
 
 class RunStore(Protocol):
@@ -74,6 +81,7 @@ class RunStore(Protocol):
     async def get_run(self, run_id: str) -> dict | None: ...
     async def list_runs(self, status: str | None = None, limit: int = 100) -> list[dict]: ...
     async def close(self) -> None: ...
+    async def now(self) -> float: ...
 
 
 def open_store(url: str) -> "SQLStore":
@@ -101,6 +109,27 @@ class SQLStore:
 
         return await asyncio.to_thread(work)
 
+    def _create(self, run):
+        """Create the tables, then bring them up to date. Callers hold a lock, so workers may start together."""
+        for statement in SCHEMA.split(";"):
+            run(statement, ())
+        rows = run("SELECT version FROM workflow_schema", ())
+        if not rows:
+            run("INSERT INTO workflow_schema (version) VALUES (0)", ())
+        current = rows[0]["version"] if rows else 0
+        if current > len(MIGRATIONS):
+            raise RuntimeError(
+                f"The database is at schema version {current}, newer than this strands-workflow knows "
+                f"({len(MIGRATIONS)}). Upgrade strands-workflow."
+            )
+        for version, sql in enumerate(MIGRATIONS[current:], start=current + 1):
+            run(sql.format(now=self.NOW), ())
+            run("UPDATE workflow_schema SET version = ?", (version,))
+
+    async def now(self):
+        """The database clock, which every worker shares."""
+        return (await self._one(f"SELECT {self.NOW} AS now", ()))["now"]
+
     async def _one(self, sql, params):
         rows = await self._do(lambda run: run(sql, params))
         return rows[0] if rows else None
@@ -124,13 +153,16 @@ class SQLStore:
         row = await self._one(
             f"""UPDATE workflow_runs SET
                     attempts = attempts + CASE WHEN status = 'running' THEN 1 ELSE 0 END,
-                    status = 'running', waiting_for = NULL, wake_at = NULL, owner = ?, lease_until = {self.NOW} + ?
+                    deadline = deadline + CASE WHEN status = 'waiting' THEN {self.NOW} - COALESCE(parked_at, {self.NOW})
+                        ELSE 0 END,
+                    status = 'running', waiting_for = NULL, wake_at = NULL, parked_at = NULL, owner = ?,
+                    lease_until = {self.NOW} + ?
                 WHERE id = (
                     SELECT r.id FROM workflow_runs r
                     WHERE r.version = ? AND r.workflow IN ({marks}) AND (
                         r.status = 'pending'
                         OR (r.status = 'running' AND r.lease_until < {self.NOW})
-                        OR (r.status = 'waiting' AND (r.deadline <= {self.NOW} OR r.wake_at <= {self.NOW} OR (EXISTS (
+                        OR (r.status = 'waiting' AND (r.wake_at <= {self.NOW} OR (EXISTS (
                             SELECT 1 FROM workflow_signals s WHERE s.run_id = r.id AND s.name = r.waiting_for)
                             -- with several approvals open, wake only once every one of them is answered
                             AND NOT EXISTS (SELECT 1 FROM workflow_interrupts i WHERE i.run_id = r.id AND NOT EXISTS (
@@ -180,10 +212,11 @@ class SQLStore:
     ):
         def work(run):
             if not run(
-                """UPDATE workflow_runs
-                   SET status = ?, result = ?, error = ?, waiting_for = ?, wake_at = ?, owner = NULL, lease_until = 0
+                f"""UPDATE workflow_runs
+                   SET status = ?, result = ?, error = ?, waiting_for = ?, wake_at = ?, owner = NULL, lease_until = 0,
+                       parked_at = CASE WHEN ? = 'waiting' THEN {self.NOW} END
                    WHERE id = ? AND owner = ? AND status = 'running' RETURNING id""",
-                (status, json.dumps(result), error, waiting_for, wake_at, run_id, owner),
+                (status, json.dumps(result), error, waiting_for, wake_at, status, run_id, owner),
             ):
                 return False
             for item in interrupts:
@@ -278,8 +311,7 @@ class SQLiteStore(SQLStore):
         self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self._tx() as run:
-            for statement in SCHEMA.split(";"):
-                run(statement, ())
+            self._create(run)
 
     @contextmanager
     def _tx(self):
@@ -324,8 +356,7 @@ class PostgresStore(SQLStore):
             self.pool.wait(timeout=10)
             with self._tx() as run:
                 run("SELECT pg_advisory_xact_lock(727261)", ())  # workers may start together
-                for statement in SCHEMA.split(";"):
-                    run(statement, ())
+                self._create(run)
         except BaseException:
             self.pool.close()
             raise
