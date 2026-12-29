@@ -70,7 +70,7 @@ class Retry:
 
     def delay(self, attempt: int) -> float:
         """Seconds to wait after the given failed attempt (1 is the first)."""
-        ceiling = min(self.max_delay, self.initial_delay * 2 ** (attempt - 1))
+        ceiling = min(self.max_delay, self.initial_delay * 2.0 ** (attempt - 1))
         return ceiling / 2 + random.uniform(0, ceiling / 2)
 
 
