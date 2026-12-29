@@ -1,5 +1,6 @@
 """rt.prune deletes finished runs and everything saved for them, and nothing else."""
 
+import asyncio
 import os
 import uuid
 
@@ -51,6 +52,7 @@ async def test_prune(url):
         await rt.cancel("stopped")
 
         assert await rt.prune(3600) == 0  # all too recent
+        await asyncio.sleep(0.05)  # older_than=0 means ended before now, which a fast machine can tie with
         assert await rt.prune(0, statuses=["cancelled"]) == 1
         assert await rt.status("stopped") is None and await rt.status("done-1")
         assert await rt.prune(0, limit=1) == 1 and await rt.prune(0) == 1 and await rt.prune(0) == 0
