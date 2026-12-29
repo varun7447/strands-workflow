@@ -10,9 +10,11 @@ import hashlib
 import json
 import logging
 import os
+import random
 import time
 import uuid
-from typing import Any, Awaitable, Callable, Collection, NoReturn, cast
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Collection, Iterable, NoReturn, cast
 
 from strands import Agent
 from strands.interrupt import InterruptException
@@ -22,7 +24,7 @@ from strands.multiagent.graph import Graph
 from strands.plugins import Plugin
 from strands.types._events import ToolInterruptEvent
 
-from .stores import RunStore, open_store
+from .stores import FINISHED, RunStore, open_store
 
 logger = logging.getLogger(__name__)
 
@@ -33,10 +35,62 @@ Approve = Collection[str] | Callable[[str, dict], bool]
 class Suspended(Exception):
     """The run is parked until signal() or an approval arrives. Let this propagate."""
 
-    def __init__(self, waiting_for: str, interrupts: Collection[dict] = (), wake_at: float | None = None):
+    def __init__(
+        self,
+        waiting_for: str,
+        interrupts: Collection[dict] = (),
+        wake_at: float | None = None,
+        names: Collection[str] = (),
+    ):
         super().__init__(waiting_for)
+        self.names = list(names)  # wait_any: a signal under any of these wakes the run
         self.wake_at = wake_at
         self.waiting_for, self.interrupts = waiting_for, list(interrupts)
+
+
+@dataclass(frozen=True)
+class Retry:
+    """How run.step retries a call that raises, before the error reaches the workflow.
+
+    attempts counts every try, the first included. The wait before try n is about initial_delay * 2 ** (n - 2),
+    capped at max_delay, with jitter so workers that failed together don't retry together. Only errors that are
+    instances of on are retried. Attempts are counted within one worker's turn, so a crash starts the count again.
+    """
+
+    attempts: int = 3
+    initial_delay: float = 1.0
+    max_delay: float = 60.0
+    on: tuple[type[Exception], ...] = (Exception,)
+
+    def __post_init__(self) -> None:
+        if self.attempts < 1:
+            raise ValueError("attempts must be at least 1")
+        if self.initial_delay < 0 or self.max_delay < 0:
+            raise ValueError("delays can't be negative")
+
+    def delay(self, attempt: int) -> float:
+        """Seconds to wait after the given failed attempt (1 is the first)."""
+        ceiling = min(self.max_delay, self.initial_delay * 2 ** (attempt - 1))
+        return ceiling / 2 + random.uniform(0, ceiling / 2)
+
+
+_current_key: contextvars.ContextVar[str | None] = contextvars.ContextVar("strands_workflow_key", default=None)
+
+
+def _key(run_id: str, name: str) -> str:
+    return "sw-" + hashlib.sha256(f"{run_id}\0{name}".encode()).hexdigest()[:40]
+
+
+def idempotency_key() -> str:
+    """The idempotency key of the step or durable tool call that is running now.
+
+    The same call gets the same key every time it runs, after a retry, a crash or a lease loss. Pass it to services
+    that accept one (payments, deploys, ticket systems), so a call that runs twice takes effect once.
+    """
+    key = _current_key.get()
+    if key is None:
+        raise RuntimeError("idempotency_key() works only inside run.step() or a tool of a durable agent")
+    return key
 
 
 class _Call:
@@ -88,14 +142,20 @@ class Run:
         self._approvals: dict[str, dict] = {}  # by interrupt name, which survives the trip up from a sub-agent
         self._parked: Suspended | None = None
 
-    async def step(self, name: str, fn: Callable[[], Awaitable[Any]]) -> Any:
-        """Return the saved result, or run fn once and save it. Results must be JSON-serializable."""
+    async def step(self, name: str, fn: Callable[[], Awaitable[Any]], *, retry: Retry | None = None) -> Any:
+        """Return the saved result, or run fn and save it. Results must be JSON-serializable.
+
+        retry: try again with backoff when fn raises, before the error reaches the workflow. Inside fn,
+        idempotency_key() gives a key that stays the same every time this step runs.
+        """
         found, saved = await self.load(name)
         if found:
             return saved
-        if time.monotonic() >= self._expires:
-            self._abandon()
-        result = await fn()
+        token = _current_key.set(_key(self.id, name))
+        try:
+            result = await self._attempt(name, fn, retry)
+        finally:
+            _current_key.reset(token)
         json.dumps(result)  # a result that can't be saved is the workflow's error, not the store's
         try:
             saved = await self._store.save_step(self.id, self._owner, name, result)
@@ -105,6 +165,34 @@ class Run:
         if not saved:
             self._abandon()
         return result
+
+    async def _attempt(self, name: str, fn: Callable[[], Awaitable[Any]], retry: Retry | None) -> Any:
+        attempt = 1
+        while True:
+            if time.monotonic() >= self._expires:
+                self._abandon()
+            try:
+                return await fn()
+            except Suspended:
+                raise
+            except Exception as e:
+                if retry is None or attempt >= retry.attempts or not isinstance(e, retry.on):
+                    raise
+                delay = retry.delay(attempt)
+                logger.warning(
+                    "run_id=<%s>, step=<%s>, attempt=<%d>, delay=<%.1f> | step failed, retrying: %r",
+                    self.id,
+                    name,
+                    attempt,
+                    delay,
+                    e,
+                )
+                await asyncio.sleep(delay)
+                attempt += 1
+
+    def idempotency_key(self, name: str) -> str:
+        """The key idempotency_key() gives inside the step called name."""
+        return _key(self.id, name)
 
     async def load(self, name: str) -> tuple[bool, Any]:
         self._still_parked()
@@ -141,6 +229,51 @@ class Run:
             return {"value": value}
 
         return (await self.step(key, outcome))["value"]
+
+    async def wait_any(
+        self, names: Iterable[str], *, timeout: float | None = None, default: Any = None
+    ) -> tuple[str | None, Any]:
+        """Park until a signal arrives under any of names. Returns (name, value) of the first one to arrive.
+
+        After timeout seconds without one, returns (None, default). Like wait_for, the outcome is saved, so it
+        stays the same after a restart even if more signals arrive later.
+        """
+        names = list(names)
+        if not names or len(set(names)) != len(names) or not all(isinstance(n, str) for n in names):
+            raise ValueError("wait_any takes one or more different signal names")
+        key, wake_at = "wait-any:" + "|".join(names), None
+        found, saved = await self.load(key)
+        if found:
+            return saved["name"], saved["value"]
+        arrived: tuple[str | None, Any] | None = await self._first_signal(names)
+        if arrived is None and timeout is not None:
+
+            async def until():
+                return await self._now() + timeout
+
+            wake_at = await self.step(f"{key}:until", until)
+            if await self._now() >= wake_at:
+                arrived = (None, default)
+        if arrived is None:
+            raise self._park(Suspended(names[0], wake_at=wake_at, names=names))
+        name, value = arrived
+
+        async def outcome():
+            return {"name": name, "value": value}
+
+        saved = await self.step(key, outcome)
+        return saved["name"], saved["value"]
+
+    async def _first_signal(self, names: list[str]) -> tuple[str, Any] | None:
+        load_signals = getattr(self._store, "load_signals", None)
+        if load_signals:
+            found = await load_signals(self.id, names)
+            return found[0] if found else None
+        for name in names:  # a store without arrival times: first in the order given
+            ok, value = await self._store.load_signal(self.id, name)
+            if ok:
+                return name, value
+        return None
 
     def durable(self, agent_name: str, *, approve: Approve = ()) -> "DurablePlugin":
         """Plugin for one agent. The name must be unique within the run and stable across restarts.
@@ -502,6 +635,16 @@ class WorkflowRuntime:
             return False
         return await self.store.signal(run_id, id, response)
 
+    async def prune(self, older_than: float, *, statuses: Iterable[str] = FINISHED, limit: int = 1000) -> int:
+        """Delete finished runs that ended more than older_than seconds ago, with their steps and signals.
+
+        Deletes at most limit runs per call and returns how many it deleted, so call it until it returns 0.
+        Only finished runs (completed, failed, timed_out, cancelled) can be deleted.
+        """
+        if older_than < 0:
+            raise ValueError("older_than can't be negative")
+        return await self.store.prune(older_than, statuses, limit)
+
     async def cancel(self, run_id: str) -> bool:
         """Stop a run. A worker that is busy with it notices within a third of its lease."""
         return await self.store.cancel_run(run_id)
@@ -544,12 +687,15 @@ class WorkflowRuntime:
     @staticmethod
     def _waiting(suspended: Suspended) -> dict[str, Any]:
         items = json.loads(json.dumps(suspended.interrupts, default=str))
-        return {
+        end = {
             "status": "waiting",
             "waiting_for": suspended.waiting_for,
             "interrupts": items,
             "wake_at": suspended.wake_at,
         }
+        if suspended.names:  # only wait_any needs it, so stores written for 0.1 still work without it
+            end["waiting_names"] = suspended.names
+        return end
 
     async def _execute(self, record: dict, owner: str, claimed_at: float) -> None:
         run = Run(self.store, record, owner, self.lease, claimed_at)

@@ -21,7 +21,8 @@ from strands.models.model import Model
 from strands.multiagent import GraphBuilder
 from strands.session import FileSessionManager
 
-from strands_workflow import WorkflowRuntime
+from strands_workflow import WorkflowRuntime, idempotency_key
+from strands_workflow.runtime import _key
 
 LEASE = 1.5
 ENV = os.environ
@@ -321,6 +322,22 @@ async def limited(run, task):
     return [first, await run.wait_for("b")]
 
 
+async def either(run, task):
+    name, value = await run.wait_any(["approve", "reject"], timeout=task, default="none")
+    log(f"either:{name}:{value}")
+    return [name, value]
+
+
+async def keyed(run, task):
+    async def charge():
+        log(f"charge:{idempotency_key()}")
+        if ENV.get("HANG"):
+            await asyncio.sleep(float(ENV["HANG"]))
+        return "charged"
+
+    return await run.step("charge", charge)
+
+
 async def swallowed(run, task):
     try:
         answer = await run.wait_for("ok")
@@ -352,7 +369,7 @@ async def unsaveable(run, task):
 
 def runtime():
     rt = WorkflowRuntime(ENV["T_URL"], version=ENV["T_VERSION"], lease=LEASE, max_crashes=2)
-    for fn in (pipeline, approval, limited, swallowed, sleepy, flaky, poison, unsaveable, gated, single, asking, hooked,
+    for fn in (pipeline, approval, limited, either, keyed, swallowed, sleepy, flaky, poison, unsaveable, gated, single, asking, hooked,
                graph_crash, graph_gate, graph_loop, graph_fail, replayed, misuse,
                as_tool, harness_sub, background, image):
         rt.workflow(fn)
@@ -484,6 +501,27 @@ def t_deadlines(r):
     assert call("status", r + "-w")["status"] == "waiting"  # time parked does not count toward the limit
     call("signal", r + "-w", "approve", True); drain()
     assert call("status", r + "-w")["status"] == "completed"
+
+
+def t_wait_any(r):
+    call("start", "either", r); drain()
+    call("signal", r, "unrelated", 1); drain()  # another name doesn't wake it
+    assert call("status", r)["status"] == "waiting" and not any(e.startswith("either") for e in effects())
+    call("signal", r, "reject", "no"); drain()
+    call("signal", r, "approve", "yes"); drain()  # too late: the outcome is saved
+    s = call("status", r); assert s["status"] == "completed" and s["result"] == ["reject", "no"], s
+    call("start", "either", r + "-early"); call("signal", r + "-early", "reject", "first")
+    time.sleep(0.05); call("signal", r + "-early", "approve", "second"); drain()
+    assert call("status", r + "-early")["result"] == ["reject", "first"]  # earliest wins, not list order
+    call("start", "either", r + "-t", 1); drain(); time.sleep(1.5); drain()
+    assert call("status", r + "-t")["result"] == [None, "none"]
+
+
+def t_idempotency_key_survives_a_crash(r):
+    call("start", "keyed", r)
+    p = worker(HANG="60"); wait_for(f"charge:{_key(r, 'charge')}"); p.kill(); p.wait(); time.sleep(LEASE); drain()
+    assert call("status", r)["result"] == "charged"
+    assert effects() == [f"charge:{_key(r, 'charge')}"] * 2, effects()  # ran twice, with the same key both times
 
 
 def t_caught_park_still_parks(r):

@@ -84,6 +84,7 @@ strands-workflow respond run-1 <id> '"yes"'     # a tool's own question
 strands-workflow signal run-1 approve true      # run.wait_for("approve")
 strands-workflow retry run-1
 strands-workflow cancel run-1
+strands-workflow prune --older-than 30d          # delete finished runs
 ```
 
 Set the database with the variable rather than `--db`, so the password stays out of your process list.
@@ -95,6 +96,37 @@ answer = await run.wait_for("approve", timeout=7 * 24 * 3600, default="reject")
 ```
 
 The run parks, and the clock keeps running through restarts. It is the database's clock, so workers whose clocks disagree still agree on the deadline. With no signal in time, the answer is `default`, and a later signal can't change it. Signals are kept by name, so one sent before the run reaches `wait_for` is used when it gets there.
+
+## Wait for one of several signals
+
+```python
+name, value = await run.wait_any(["approve", "reject", "cancel"], timeout=24 * 3600)
+```
+
+The run parks until a signal arrives under any of the names, and returns the first one to arrive. After `timeout` with none, it returns `(None, default)`. A signal under any other name doesn't wake it.
+
+## Retry a step
+
+```python
+from strands_workflow import Retry
+
+price = await run.step("quote", fetch_quote, retry=Retry(attempts=5, initial_delay=1, max_delay=30, on=(ConnectionError,)))
+```
+
+A failing call is tried again after a growing, jittered delay, and the error reaches the workflow only after the last attempt. List in `on` only the errors worth retrying. Model calls made by agents don't need this: Strands retries throttled and network errors itself (its `retry_strategy`), and only the reply that succeeds is saved.
+
+## Make side effects safe to repeat
+
+```python
+from strands_workflow import idempotency_key
+
+@tool
+def charge(amount: int) -> str:
+    """Charge the customer."""
+    return payments.charge(amount, idempotency_key=idempotency_key())
+```
+
+Inside `run.step` or a tool of a durable agent, `idempotency_key()` returns a key that stays the same every time that call runs: after a retry, a crash, or a worker losing its lease. Pass it to any service that accepts one, so a call that runs twice takes effect once.
 
 ## Approve a tool call
 
@@ -154,6 +186,15 @@ Same options as `create_harness()`. Sub-agents save their own steps and inherit 
 
 Tables are created on first use and upgraded in place when a newer strands-workflow opens them. An older strands-workflow refuses a database that a newer one has upgraded. Switching the URL does not move existing runs. For another database, implement `RunStore`.
 
+## Delete old runs
+
+```python
+while await rt.prune(older_than=30 * 24 * 3600):   # 1,000 runs per call
+    pass
+```
+
+Deletes finished runs (completed, failed, timed out or cancelled) that ended before then, with their steps, signals and approvals. Runs still pending, running or waiting are never deleted. `statuses=["completed"]` narrows it. From the command line: `strands-workflow prune --older-than 30d`.
+
 ## Rules for workflow code
 
 - The workflow function runs again from the top after a crash. Put anything with a side effect, and anything that changes between runs (time, random values, API reads), inside an agent tool or `run.step(name, fn)`.
@@ -166,14 +207,14 @@ Tables are created on first use and upgraded in place when a newer strands-workf
 
 - **Stored data is plain text.** Prompts, model replies, tool inputs and tool results are saved unencrypted in the database. Treat it like the data your agents see: restrict who can read it, encrypt the disk or use your database's encryption, and back it up under the same rules.
 - **Approvers are not checked.** `by` is recorded as given. Anyone who can write to the database, or call `approve`, `reject`, `respond` or `signal`, can move a run on. Check who may approve in your own app before you call these.
-- **Tools can run twice.** If a worker dies after a tool acts but before its result is saved, the tool runs again on the next worker. Give payments, deploys and similar tools an idempotency key, for example the run id plus the step name.
+- **Tools can run twice.** If a worker dies after a tool acts but before its result is saved, the tool runs again on the next worker. Pass `idempotency_key()` to payments, deploys and similar services, so a repeat takes effect once.
 - **Keep database passwords out of command lines.** Use `STRANDS_WORKFLOW_DB` rather than `--db`.
 
 To report a security problem, use [private vulnerability reporting](https://github.com/varun7447/strands-workflow/security/advisories/new) on GitHub rather than a public issue.
 
 ## Not supported yet
 
-Live token streaming, Swarm, graph nodes that are not an Agent or Graph, binary content (images, documents), removal of old runs.
+Live token streaming, Swarm, graph nodes that are not an Agent or Graph, binary content (images, documents), different versions for different workflows in one runtime, cancelling work already running in a thread.
 
 ## Development
 

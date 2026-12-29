@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from .runtime import WorkflowRuntime, default_url
+from .stores import FINISHED
 
 
 def short(id: str) -> str:
@@ -48,6 +49,19 @@ def open_runtime(url: str) -> WorkflowRuntime:
     if url.startswith("sqlite:///") and not Path(url.removeprefix("sqlite:///")).exists():
         sys.exit(f"No database at {url}. Set STRANDS_WORKFLOW_DB or pass --db.")
     return WorkflowRuntime(url)
+
+
+def parse_age(text: str) -> float:
+    """Seconds, or a number with s, m, h or d: 90, 15m, 12h, 30d."""
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    try:
+        number, unit = (text[:-1], text[-1]) if text[-1:] in units else (text, "s")
+        seconds = float(number) * units[unit]
+    except ValueError:
+        raise argparse.ArgumentTypeError("use seconds, or a number with s, m, h or d, such as 30d") from None
+    if seconds < 0:
+        raise argparse.ArgumentTypeError("can't be negative")
+    return seconds
 
 
 def parse_json(text: str):
@@ -138,6 +152,11 @@ async def command(args) -> int:
             if not await rt.cancel(args.run_id):
                 sys.exit("That run doesn't exist or has already finished.")
             print(f"Cancelled {args.run_id}")
+        elif args.command == "prune":
+            total = 0
+            while deleted := await rt.prune(args.older_than, statuses=args.status or FINISHED):
+                total += deleted
+            print(f"Deleted {total} run{'' if total == 1 else 's'}")
     finally:
         await rt.store.close()
     return 0
@@ -160,7 +179,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("worker", "run workflows from an app file", "app").add_argument("--concurrency", type=int, default=4)
     p = add("start", "queue a run", "app", "workflow", "run_id")
     p.add_argument("--input", type=parse_json, help="JSON")
-    p.add_argument("--timeout", type=float, default=3600, help="seconds, including time spent waiting for people")
+    p.add_argument("--timeout", type=float, default=3600, help="seconds of work; time spent waiting doesn't count")
     p = add("runs", "list runs, newest first")
     p.add_argument(
         "--status", choices=["pending", "running", "waiting", "completed", "failed", "timed_out", "cancelled"]
@@ -183,6 +202,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("retry", "retry from the saved steps", "run_id")
     p.add_argument("--timeout", type=float, default=3600)
     add("cancel", "stop a run", "run_id")
+    p = add("prune", "delete finished runs and everything saved for them")
+    p.add_argument("--older-than", type=parse_age, required=True, help="such as 30d: runs that ended before then")
+    p.add_argument("--status", action="append", choices=FINISHED, help="only these (repeatable; default: all finished)")
     return parser
 
 
